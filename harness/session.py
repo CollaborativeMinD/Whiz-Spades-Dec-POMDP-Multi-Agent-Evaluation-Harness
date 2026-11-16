@@ -2,7 +2,8 @@
 import hashlib
 import json
 import os
-import selectors
+import signal
+from contextlib import contextmanager
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -14,6 +15,18 @@ def encode(value):
 
 def digest(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
+
+@contextmanager
+def deadline(seconds, reason):
+    def expired(*_):
+        raise TimeoutError(reason)
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 class Engine:
     def __enter__(self):
@@ -27,13 +40,10 @@ class Engine:
         self.proc.communicate(timeout=5)
 
     def ask(self, op, **fields):
-        self.proc.stdin.write((json.dumps(dict(op=op, **fields), allow_nan=False) + "\n").encode())
-        self.proc.stdin.flush()
-        with selectors.DefaultSelector() as selector:
-            selector.register(self.proc.stdout, selectors.EVENT_READ)
-            if not selector.select(timeout=5):
-                raise TimeoutError("ENGINE_RPC_DEADLINE")
-        line = self.proc.stdout.readline(8_388_609)
+        with deadline(5, "ENGINE_RPC_DEADLINE"):
+            self.proc.stdin.write((json.dumps(dict(op=op, **fields), allow_nan=False) + "\n").encode())
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline(8_388_609)
         if not line or len(line) > 8_388_608:
             raise ValueError("ENGINE_RPC_RESPONSE")
         reply = json.loads(line)
