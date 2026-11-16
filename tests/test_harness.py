@@ -1,5 +1,8 @@
 import json
 import sqlite3
+import subprocess
+import sys
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +58,35 @@ class HarnessTest(unittest.TestCase):
             with sqlite3.connect(root / "private/checkpoint.sqlite") as conn:
                 row = json.loads(conn.execute("SELECT receipt FROM calls").fetchone()[0])
             self.assertEqual(row["status"], "RESERVED")
+
+    def test_process_loss_preserves_reservation_before_dispatch_return(self):
+        child = """
+import os
+import sys
+from pathlib import Path
+from run import Fixture, SEATS, run
+class Crash(Fixture):
+    def send(self, request, seconds):
+        os._exit(23)
+run(Path(sys.argv[1]), dict.fromkeys(SEATS, Crash()), 707, 100, 1, 64, 5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "episode"
+            self.assertEqual(subprocess.run([sys.executable, "-c", child, str(root)], timeout=10).returncode, 23)
+            self.assertEqual(list((root / "public").iterdir()), [])
+            with sqlite3.connect(root / "private/checkpoint.sqlite") as conn:
+                rows = conn.execute("SELECT receipt FROM calls").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(json.loads(rows[0][0])["status"], "RESERVED")
+
+    def test_unresponsive_engine_is_bounded(self):
+        popen = subprocess.Popen
+        def stall(*args, **kwargs):
+            return popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        with patch("session.subprocess.Popen", side_effect=stall):
+            with Engine() as engine:
+                with self.assertRaisesRegex(TimeoutError, "ENGINE_RPC_DEADLINE"):
+                    engine.ask("init", seed=707, id="game")
 
     def test_stale_foreign_and_unknown_operations_do_not_apply(self):
         with Engine() as engine:
