@@ -9,7 +9,7 @@ export function whizLegal(s){
  return legalActions(s,p.id).filter(a=>a.type!=='BID'||a.bid===0||a.bid===p.hand.filter(isSpade).length);
 }
 export function whizApply(s,id,a){
- if(id!==s.players[s.activePlayerIndex].id||!whizLegal(s).some(x=>JSON.stringify(x)===JSON.stringify(a)))throw Error('ILLEGAL_ACTION');
+ if(id!==s.players[s.activePlayerIndex].id||!whizLegal(s).some(x=>a && Object.keys(a).length===Object.keys(x).length && Object.keys(x).every(k=>Object.hasOwn(a,k)&&a[k]===x[k])))throw Error('ILLEGAL_ACTION');
  return applyAction(s,id,a);
 }
 export function setup(seed,id,target=100){

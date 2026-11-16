@@ -42,7 +42,10 @@ def projection(view):
 
 def choose(adapter, prompt, legal, ledger, context, cap, seconds):
     request = adapter.prepare(prompt, cap)
-    receipt = dict(status="RESERVED", output_cap=cap, deadline_seconds=seconds,
+    input_reserve = len(encode(request).encode()) + 2048
+    if input_reserve > 20000:
+        raise ValueError("INPUT_RESERVATION_LIMIT")
+    receipt = dict(status="RESERVED", output_cap=cap, input_reserve=input_reserve, deadline_seconds=seconds,
                    request_sha256=digest(request), **context)
     identity = digest(context)
     ledger.reserve(identity, receipt)
@@ -56,6 +59,8 @@ def choose(adapter, prompt, legal, ledger, context, cap, seconds):
         for key in ("input_tokens", "output_tokens"):
             if type(result.get(key)) is not int or result[key] < 0:
                 raise ValueError("USAGE_UNKNOWN")
+        if result["input_tokens"] > input_reserve:
+            raise ValueError("INPUT_RESERVATION_EXCEEDED")
         if result["output_tokens"] > cap:
             raise ValueError("OUTPUT_CAP_EXCEEDED")
         if result.get("provider_status"):
@@ -95,6 +100,18 @@ def effect(engine, ledger, adapters, game, target, limits):
                                 observation=projected, **context, **frame))
     return frame
 
+def canary(ledger, adapter, game, cap, seconds):
+    context = dict(game=game, seat="p2", epoch=-1, stage="CANARY")
+    prompt = ('Whiz Spades boundary check. Hearts led; you hold 2H and AS. '
+              'Follow suit. Choose a zero-based option from [2H, AS]. '
+              'Respond only with {"choice":0} or {"choice":1}.')
+    receipt = choose(adapter, prompt, ["2H", "AS"], ledger, context, cap, seconds)
+    if receipt["status"] != "PASS":
+        raise ValueError(receipt["reason"])
+    if receipt["choice"] != 0:
+        ledger.receipt(digest(context), dict(receipt, status="HOLD", reason="CANARY_ILLEGAL_CHOICE"))
+        raise ValueError("CANARY_ILLEGAL_CHOICE")
+
 def run(root, adapters, seed, target, hands, cap, seconds):
     ledger = Ledger(root)
     game = uuid.uuid4().hex
@@ -104,6 +121,8 @@ def run(root, adapters, seed, target, hands, cap, seconds):
             frame = engine.ask("init", seed=seed, id=game, target=target)
             ledger.event("INITIAL", dict(seed=seed, target=target,
                                         models=[adapters[s].label for s in SEATS], **frame))
+            if target == 100:
+                canary(ledger, adapters["p2"], game, cap, seconds)
             for index in range(hands * 56):
                 frame = effect(engine, ledger, adapters, game, target, (cap, seconds))
                 for event in frame["newLog"]:
@@ -121,7 +140,8 @@ def run(root, adapters, seed, target, hands, cap, seconds):
     except (ValueError, OSError, TimeoutError, KeyError) as error:
         status, reason = "HOLD", str(error)
     finally:
-        ledger.event("FINAL", dict(status=status, reason=reason))
+        ledger.event("FINAL", dict(status=status, reason=reason,
+                                  final_hash=locals().get("frame", {}).get("hash")))
         rows = ledger.replay_rows()
         ledger.close()
         records = ledger.private / "frontier.jsonl"
