@@ -29,7 +29,12 @@ class Fixture:
         return prompt
 
     def send(self, request, seconds):
-        return {"choice": 0, "input_tokens": 0, "output_tokens": 1}
+        if "\n{" not in request:
+            choice = 0
+        else:
+            visible = json.loads(request.rsplit("\n", 1)[-1])
+            choice = len(visible["legal"]) - 1 if visible["phase"] == "bidding" else 0
+        return {"choice": choice, "input_tokens": 0, "output_tokens": 1}
 
 def projection(view):
     if set(p["id"] for p in view["players"]) != set(SEATS):
@@ -46,7 +51,7 @@ def choose(adapter, prompt, legal, ledger, context, cap, seconds):
     if input_reserve > 20000:
         raise ValueError("INPUT_RESERVATION_LIMIT")
     receipt = dict(status="RESERVED", output_cap=cap, input_reserve=input_reserve, deadline_seconds=seconds,
-                   request_sha256=digest(request), **context)
+                   request_sha256=digest(request), configured_model=adapter.label, **context)
     identity = digest(context)
     ledger.reserve(identity, receipt)
     started = time.monotonic()
@@ -127,6 +132,8 @@ def run(root, adapters, seed, target, hands, cap, seconds):
                 frame = effect(engine, ledger, adapters, game, target, (cap, seconds))
                 for event in frame["newLog"]:
                     if event["type"] == "HAND":
+                        if engine.ask("verify")["final_hash"] != frame["hash"]:
+                            raise ValueError("HAND_REPLAY_MISMATCH")
                         p = event["payload"]
                         ledger.hand(p["handNumber"], frame["hash"], p["scores"], p["bags"])
                 if frame["snapshot"]["status"] == "ended" or (target == 100 and index == 55):
