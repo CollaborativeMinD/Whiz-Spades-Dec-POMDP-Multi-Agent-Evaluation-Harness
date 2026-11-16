@@ -2,7 +2,7 @@ name: Whiz harness tests
 
 on:
   push:
-    branches: [whiz-replay-receipts]
+    branches: [main, whiz-replay-receipts]
   pull_request:
     branches: [whiz-standalone, main]
     paths:
