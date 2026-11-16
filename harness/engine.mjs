@@ -30,19 +30,21 @@ function dispatch(cmd){
  if(cmd.op==='init'){state=setup(cmd.seed,cmd.id,cmd.target??100);initial=state;events=[];}
  if(cmd.op==='step'){
   const before=state,player=state.players[state.activePlayerIndex].id;
+  if(cmd.game!==state.id || cmd.player!==player || cmd.epoch!==state.version || cmd.viewDigest!==hash(observe(state))) throw Error('STALE_DECISION');
   state=whizApply(state,player,cmd.action);events.push({player,action:cmd.action});
   return {snapshot:snapshot(state),hash:hash(state),newLog:state.log.slice(before.log.length)};
  }
- if(cmd.op==='observe')return observe(state);
+ if(cmd.op==='observe')return {view:observe(state),viewDigest:hash(observe(state)),stateHash:hash(state)};
  if(cmd.op==='bot')return decide(viewFor(state,state.players[state.activePlayerIndex].id),state.players[state.activePlayerIndex].id);
  if(cmd.op==='verify'){
   let replay=initial;for(const e of events)replay=whizApply(replay,e.player,e.action);
   if(hash(replay)!==hash(state))throw Error('REPLAY_MISMATCH');
   return {replay_verified:true,final_hash:hash(state),actions:events.length,status:state.status,log:state.log};
  }
- return {snapshot:snapshot(state),hash:hash(state)};
+ if(cmd.op==='init')return {snapshot:snapshot(state),hash:hash(state)};
+ throw Error('UNKNOWN_OPERATION');
 }
 if(process.argv[1]?.split('/').pop()==='engine.mjs'){
  const rl=readline.createInterface({input:process.stdin});
- for await(const line of rl){try{console.log(JSON.stringify({ok:true,result:dispatch(JSON.parse(line))}));}catch{console.log(JSON.stringify({ok:false,reason:'ENGINE_REJECTED'}));}}
+ for await(const line of rl){try{console.log(JSON.stringify({ok:true,result:dispatch(JSON.parse(line))}));}catch(e){const reason=['ILLEGAL_ACTION','STALE_DECISION','UNKNOWN_OPERATION','PRIVATE_VIEW_BREACH'].includes(e.message)?e.message:'ENGINE_REJECTED';console.log(JSON.stringify({ok:false,reason}));}}
 }
