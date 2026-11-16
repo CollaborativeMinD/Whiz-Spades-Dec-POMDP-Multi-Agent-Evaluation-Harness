@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from session import Engine, Ledger, ROOT, digest, encode
+from session import Engine, Ledger, ROOT, digest, encode, publish
 
 SEATS = ("p1", "p2", "p3", "p4")
 PUBLIC = ("you", "partner", "players", "phase", "handNumber", "trickNumber",
@@ -140,7 +140,7 @@ def run(root, adapters, seed, target, hands, cap, seconds):
     except (ValueError, OSError, TimeoutError, KeyError) as error:
         status, reason = "HOLD", str(error)
     finally:
-        ledger.event("FINAL", dict(status=status, reason=reason,
+        ledger.event("FINAL", dict(status=status, reason=reason, last_call=ledger.last_call(),
                                   final_hash=locals().get("frame", {}).get("hash")))
         rows = ledger.replay_rows()
         ledger.close()
@@ -149,19 +149,45 @@ def run(root, adapters, seed, target, hands, cap, seconds):
         if rows[0]["kind"] == "INITIAL":
             subprocess.run([sys.executable, str(ROOT / "render.py"), str(ledger.private)], check=True)
     print(f"{status} {reason or ''}".rstrip())
-    return int(status != "COMPLETE")
+    return {"status": status, "winner_ids": locals().get("frame", {}).get("snapshot", {}).get("winnerIds", [])}
+
+def series(root, adapters, seed, hands, cap, seconds):
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    wins = [0, 0]
+    status = "HOLD"
+    for index in range(5):
+        outcome = run(root / f"game-{index + 1}", adapters,
+                      (seed + index) % 2**32, 300, hands, cap, seconds)
+        if outcome["status"] != "COMPLETE":
+            break
+        ids = outcome["winner_ids"]
+        if ids not in (["p1", "p3"], ["p2", "p4"]):
+            raise ValueError("WINNER_CONTRACT_INVALID")
+        wins[int(ids == ["p2", "p4"])] += 1
+        if max(wins) == 3:
+            status = "COMPLETE"
+            break
+    publish(root / "series.json", dict(status=status, wins=wins, games_attempted=index + 1))
+    return status
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", action="store_true")
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--seed", type=int, default=707)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--series", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--target", type=int, choices=(100, 300), default=100)
     parser.add_argument("--hands", type=int)
     parser.add_argument("--cap", type=int, default=8192)
     parser.add_argument("--seconds", type=float, default=240)
     args = parser.parse_args()
+    if args.series:
+        args.target = 300
+    if args.seed is None:
+        if args.target == 300:
+            parser.error("provide an explicit seed for 300-point games")
+        args.seed = 707
     hands = args.hands if args.hands is not None else (1 if args.target == 100 else 20)
     if not 0 <= args.seed < 2**32 or not 1 <= hands <= 20 or not 1 <= args.cap <= 8192 or not 0 < args.seconds <= 240:
         parser.error("invalid run bounds")
@@ -173,7 +199,12 @@ def main():
         from adapters import load
         adapters = load(args.config)
     out = args.out or Path("runs") / uuid.uuid4().hex
-    return run(out, adapters, args.seed, args.target, hands, args.cap, args.seconds)
+    limits = (hands, args.cap, args.seconds)
+    if args.series:
+        status = series(out, adapters, args.seed, *limits)
+    else:
+        status = run(out, adapters, args.seed, args.target, *limits)["status"]
+    return int(status != "COMPLETE")
 
 if __name__ == "__main__":
     sys.exit(main())

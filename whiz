@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+cd "$root"
+npm ci --ignore-scripts --prefix harness --fetch-retries=0
+python3 harness/patch_engine.py
+exec python3 harness/run.py "$@"

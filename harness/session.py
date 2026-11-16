@@ -97,6 +97,10 @@ class Ledger:
         publish(self.public / f"hand-{index:03}.json",
                 dict(hand=index, checkpoint_sha256=checkpoint, scores=scores, bags=bags))
 
+    def last_call(self):
+        row = self.db.execute("SELECT receipt FROM calls ORDER BY rowid DESC LIMIT 1").fetchone()
+        return json.loads(row[0]) if row else None
+
     def replay_rows(self):
         return [dict(kind=kind, **json.loads(body)) for kind, body in
                 self.db.execute("SELECT kind,body FROM events ORDER BY seq")]
