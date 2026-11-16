@@ -1,0 +1,46 @@
+name: Whiz harness tests
+
+on:
+  push:
+    branches: [main, whiz-replay-receipts]
+  pull_request:
+    branches: [whiz-standalone, main]
+    paths:
+      - 'harness/**'
+      - 'tests/**'
+      - '.github/workflows/whiz-harness.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: harness
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and patch engine dependencies
+        id: engine
+        run: |
+          npm ci --ignore-scripts --prefix harness --fetch-retries=0
+          python3 harness/patch_engine.py
+      - name: Engine tests
+        run: node harness/test_engine.mjs
+      - name: Python unittest
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: python3 -m unittest -v
+      - name: Parameterized replay tests
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: |
+          python3 -m pip install pytest==8.3.5
+          python3 -m pytest -v tests/frontier_pytest.py
