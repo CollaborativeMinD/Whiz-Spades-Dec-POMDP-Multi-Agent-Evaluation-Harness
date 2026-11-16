@@ -22,7 +22,12 @@ RULES = (
     "one key, choice, containing the zero-based legal action index."
 )
 
+CANARY_PROMPT = ('Whiz Spades boundary check. Hearts led; you hold 2H and AS. '
+                 'Follow suit. Choose a zero-based option from [2H, AS]. '
+                 'Respond only with {"choice":0} or {"choice":1}.')
+
 class Fixture:
+    provider = "fixture"
     label = "offline-fixture"
 
     def prepare(self, prompt, cap):
@@ -46,8 +51,9 @@ def projection(view):
     return {key: view[key] for key in PUBLIC}
 
 def choose(adapter, prompt, legal, ledger, context, cap, seconds):
-    request = adapter.prepare(prompt, cap)
-    input_reserve = len(encode(request).encode()) + 2048
+    request = dict(provider=adapter.provider, configured_model=adapter.label, prompt=prompt, output_cap=cap)
+    wire = adapter.prepare(prompt, cap)
+    input_reserve = len(encode(wire).encode()) + 2048
     if input_reserve > 20000:
         raise ValueError("INPUT_RESERVATION_LIMIT")
     receipt = dict(status="RESERVED", output_cap=cap, input_reserve=input_reserve, deadline_seconds=seconds,
@@ -56,7 +62,7 @@ def choose(adapter, prompt, legal, ledger, context, cap, seconds):
     ledger.reserve(identity, receipt)
     started = time.monotonic()
     try:
-        result = adapter.send(request, seconds)
+        result = adapter.send(wire, seconds)
         receipt.update(result)
         elapsed = time.monotonic() - started
         if elapsed >= seconds:
@@ -75,9 +81,10 @@ def choose(adapter, prompt, legal, ledger, context, cap, seconds):
         receipt["status"] = "PASS"
     except (ValueError, TimeoutError) as error:
         receipt.update(status="HOLD", reason=str(error))
-    receipt["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    elapsed = elapsed if receipt["status"] == "PASS" else time.monotonic() - started
+    receipt["elapsed_ms"] = int(elapsed * 1000)
     ledger.receipt(identity, receipt)
-    return receipt
+    return receipt, request
 
 def effect(engine, ledger, adapters, game, target, limits):
     observation = engine.ask("observe")
@@ -87,6 +94,7 @@ def effect(engine, ledger, adapters, game, target, limits):
     if not legal:
         raise ValueError("EMPTY_LEGAL_MENU")
     seat = view["you"]
+    request = None
     context = dict(game=game, seat=seat, epoch=view["version"],
                    state_sha256=observation["stateHash"], projection_sha256=digest(projected))
     if len(legal) == 1:
@@ -94,7 +102,7 @@ def effect(engine, ledger, adapters, game, target, limits):
         decision = dict(kind="FORCED_SINGLE_LEGAL_ACTION")
     else:
         prompt = f"{RULES}\nGame target: {target}.\n{encode(projected)}"
-        receipt = choose(adapters[seat], prompt, legal, ledger, context, *limits)
+        receipt, request = choose(adapters[seat], prompt, legal, ledger, context, *limits)
         if receipt["status"] != "PASS":
             raise ValueError(receipt["reason"])
         action = legal[receipt["choice"]]
@@ -102,20 +110,18 @@ def effect(engine, ledger, adapters, game, target, limits):
     frame = engine.ask("step", game=game, player=seat, epoch=view["version"],
                        viewDigest=observation["viewDigest"], action=action)
     ledger.event("ACTION", dict(player=seat, action=action, decision=decision,
-                                observation=projected, **context, **frame))
+                                observation=projected, **context, request=request, **frame))
     return frame
 
 def canary(ledger, adapter, game, cap, seconds):
     context = dict(game=game, seat="p2", epoch=-1, stage="CANARY")
-    prompt = ('Whiz Spades boundary check. Hearts led; you hold 2H and AS. '
-              'Follow suit. Choose a zero-based option from [2H, AS]. '
-              'Respond only with {"choice":0} or {"choice":1}.')
-    receipt = choose(adapter, prompt, ["2H", "AS"], ledger, context, cap, seconds)
+    receipt, request = choose(adapter, CANARY_PROMPT, ["2H", "AS"], ledger, context, cap, seconds)
+    if receipt["status"] == "PASS" and receipt["choice"] != 0:
+        receipt.update(status="HOLD", reason="CANARY_ILLEGAL_CHOICE")
+        ledger.receipt(digest(context), receipt)
+    ledger.event("CANARY", dict(receipt=receipt, request=request))
     if receipt["status"] != "PASS":
         raise ValueError(receipt["reason"])
-    if receipt["choice"] != 0:
-        ledger.receipt(digest(context), dict(receipt, status="HOLD", reason="CANARY_ILLEGAL_CHOICE"))
-        raise ValueError("CANARY_ILLEGAL_CHOICE")
 
 def run(root, adapters, seed, target, hands, cap, seconds):
     ledger = Ledger(root)

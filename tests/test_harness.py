@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 import sqlite3
 import subprocess
 import sys
@@ -7,9 +8,38 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from adapters import Adapter
 from replay import verify
 from run import Fixture, SEATS, run
 from session import Engine, Ledger
+
+TAMPER_CASES = (
+    ("output_tokens", 65, "RECEIPT_BOUNDS"),
+    ("request_sha256", "0" * 64, "REQUEST_DIGEST"),
+    ("choice", None, "ACTION_MISMATCH"),
+    ("missing_canary", None, "CANARY_MISSING"),
+    ("failed_canary", None, "RECEIPT_STATUS"),
+)
+
+def check_tamper(rows, field, value):
+    decision = next(row["decision"] for row in rows if row.get("decision", {}).get("call"))
+    if field == "missing_canary":
+        rows.pop(1)
+    elif field == "failed_canary":
+        rows[1]["receipt"]["status"] = "HOLD"
+    else:
+        decision["call"][field] = 1 - decision["call"]["choice"] if field == "choice" else value
+    return verify(rows)
+
+def mocked_rows(root):
+    adapter = Adapter(dict(provider="openai", model="fixture"), {"OPENAI_API_KEY": "fixture"})
+    body = dict(model="fixture", status="completed", usage=dict(input_tokens=2, output_tokens=5),
+                output=[dict(type="message", content=[dict(type="output_text", text='{"choice":0}')])])
+    with patch("urllib.request.build_opener") as opener:
+        opener.return_value.open.return_value.__enter__.return_value.read.return_value = json.dumps(body).encode()
+        outcome = run(root, dict.fromkeys(SEATS, adapter), 707, 100, 1, 64, 5)
+    assert outcome["status"] == "COMPLETE", outcome
+    return [json.loads(line) for line in (root / "private/frontier.jsonl").read_text().splitlines()]
 
 class Excess(Fixture):
     def send(self, request, seconds):
@@ -31,9 +61,17 @@ class HarnessTest(unittest.TestCase):
             self.assertEqual(receipt["checkpoint_sha256"], rows[-2]["hash"])
             self.assertEqual(rows[-2]["snapshot"]["handNumber"], 2)
             self.assertEqual([len(p["hand"]) for p in rows[-2]["snapshot"]["players"]], [13] * 4)
-            rows[1]["observation"].pop("history")
+            rows[2]["observation"].pop("history")
             with self.assertRaisesRegex(ValueError, "PROJECTION_MISMATCH"):
                 verify(rows)
+
+    def test_mocked_frontier_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = mocked_rows(Path(tmp) / "episode")
+        self.assertEqual(verify(rows), 56)
+        for field, value, reason in TAMPER_CASES:
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, reason):
+                check_tamper(deepcopy(rows), field, value)
 
     def test_over_cap_retained_without_effect_or_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
